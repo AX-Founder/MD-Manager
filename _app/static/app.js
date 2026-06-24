@@ -32,6 +32,7 @@ let isPrdDirty = false;
 let isSchemaDirty = false;
 let splitPreviewSyncFrame = null;
 let suppressSplitPreviewSyncUntil = 0;
+let splitScrollAnchors = null;
 
 marked.setOptions({
   gfm: true,
@@ -43,7 +44,7 @@ marked.setOptions({
 if (window.mermaid) {
   window.mermaid.initialize({
     startOnLoad: false,
-    securityLevel: 'strict',
+    securityLevel: 'loose',
     theme: 'default'
   });
 }
@@ -102,28 +103,44 @@ function assignHeadingIds(container, headings, prefix) {
   });
 }
 
-function renderMermaidBlocks(container) {
-  const codeBlocks = container.querySelectorAll('pre > code.language-mermaid, pre > code.lang-mermaid');
-  codeBlocks.forEach((codeBlock) => {
-    const mermaidBlock = document.createElement('div');
-    mermaidBlock.className = 'mermaid';
-    mermaidBlock.textContent = codeBlock.textContent;
-    codeBlock.closest('pre')?.replaceWith(mermaidBlock);
-  });
+function extractRawMermaidBlocks(md) {
+  const blocks = [];
+  const re = /^```(?:mermaid)\r?\n([\s\S]*?)^```/gm;
+  let m;
+  while ((m = re.exec(md)) !== null) blocks.push(m[1]);
+  return blocks;
+}
 
-  if (!window.mermaid) return;
+let _mermaidSeq = 0;
 
-  const mermaidBlocks = container.querySelectorAll('.mermaid');
-  if (mermaidBlocks.length === 0) return;
-
-  window.mermaid.run({ nodes: mermaidBlocks }).catch((error) => {
-    console.error(error);
-  });
+async function renderMermaidBlocks(container, rawBlocks) {
+  const codeBlocks = [...container.querySelectorAll('pre > code.language-mermaid, pre > code.lang-mermaid')];
+  for (let i = 0; i < codeBlocks.length; i++) {
+    const source = (rawBlocks[i] ?? codeBlocks[i].textContent).trim();
+    const pre = codeBlocks[i].closest('pre');
+    if (!pre) continue;
+    const wrapper = document.createElement('div');
+    wrapper.className = 'mermaid-rendered';
+    if (window.mermaid) {
+      try {
+        const { svg } = await window.mermaid.render(`mermaid-${++_mermaidSeq}`, source);
+        wrapper.innerHTML = svg;
+      } catch (e) {
+        console.error('Mermaid error:', e);
+        wrapper.textContent = source;
+      }
+    } else {
+      wrapper.textContent = source;
+    }
+    pre.replaceWith(wrapper);
+  }
 }
 
 function renderMarkdown(md) {
   const headings = extractHeadings(md);
   currentHeadings = headings;
+  const rawMermaid = extractRawMermaidBlocks(md);
+
   let html = marked.parse(md);
   html = DOMPurify.sanitize(html);
 
@@ -134,8 +151,10 @@ function renderMarkdown(md) {
   splitPreview.innerHTML = wrapper.innerHTML;
   assignHeadingIds(preview, headings, 'preview');
   assignHeadingIds(splitPreview, headings, 'split');
-  renderMermaidBlocks(preview);
-  renderMermaidBlocks(splitPreview);
+  splitScrollAnchors = null;
+  renderMermaidBlocks(preview, rawMermaid)
+    .then(() => renderMermaidBlocks(splitPreview, rawMermaid))
+    .then(() => { splitScrollAnchors = null; });
   renderToc(headings);
   wordCount.textContent = `${md.length.toLocaleString()} chars`;
 }
@@ -379,14 +398,120 @@ function scrollToHeading(heading) {
   }
 }
 
+// Measure the vertical pixel offset of the start of each requested line inside
+// a textarea, using a single hidden mirror that mimics the textarea's wrapping.
+function measureTextareaLineTops(textarea, lineIndices) {
+  const value = textarea.value;
+  const lines = value.split('\n');
+  const lineStart = [0];
+  for (let k = 0; k < lines.length; k += 1) {
+    lineStart[k + 1] = lineStart[k] + lines[k].length + 1;
+  }
+  const charOffsetForLine = (li) =>
+    lineStart[Math.max(0, Math.min(li, lines.length))];
+
+  const style = window.getComputedStyle(textarea);
+  const mirror = document.createElement('div');
+  ['fontFamily', 'fontSize', 'fontWeight', 'letterSpacing', 'lineHeight',
+   'paddingTop', 'paddingRight', 'paddingBottom', 'paddingLeft',
+   'wordWrap', 'overflowWrap', 'tabSize', 'boxSizing'].forEach(p => {
+    mirror.style[p] = style[p];
+  });
+  mirror.style.position = 'absolute';
+  mirror.style.top = '-9999px';
+  mirror.style.left = '-9999px';
+  mirror.style.visibility = 'hidden';
+  mirror.style.width = textarea.clientWidth + 'px';
+  mirror.style.height = 'auto';
+  mirror.style.overflow = 'hidden';
+  mirror.style.whiteSpace = 'pre-wrap';
+  mirror.style.wordBreak = 'break-word';
+
+  const entries = lineIndices.map((li, i) => ({ i, off: charOffsetForLine(li) }));
+  const sorted = [...entries].sort((a, b) => a.off - b.off);
+  const markers = new Array(lineIndices.length);
+  let cursor = 0;
+  sorted.forEach(({ i, off }) => {
+    const clamped = Math.min(off, value.length);
+    if (clamped > cursor) {
+      mirror.appendChild(document.createTextNode(value.slice(cursor, clamped)));
+      cursor = clamped;
+    }
+    const marker = document.createElement('span');
+    marker.textContent = '​';
+    mirror.appendChild(marker);
+    markers[i] = marker;
+  });
+  if (cursor < value.length) {
+    mirror.appendChild(document.createTextNode(value.slice(cursor)));
+  }
+
+  document.body.appendChild(mirror);
+  const tops = markers.map(m => m.offsetTop);
+  document.body.removeChild(mirror);
+  return tops;
+}
+
+// Build anchor pairs that map split-preview scroll positions to split-editor
+// scroll positions at each heading, so the two panes can be interpolated
+// piecewise-linearly instead of by a single global ratio (which drifts because
+// rendered markdown height does not map linearly to source line height).
+function buildSplitScrollAnchors() {
+  const previewMax = splitPreview.scrollHeight - splitPreview.clientHeight;
+  const editorMax = splitEditor.scrollHeight - splitEditor.clientHeight;
+  const anchors = [{ previewTop: 0, editorTop: 0 }];
+
+  if (currentHeadings.length > 0 && previewMax > 0 && editorMax > 0) {
+    const editorTops = measureTextareaLineTops(
+      splitEditor,
+      currentHeadings.map(h => h.lineIndex)
+    );
+    const previewRectTop = splitPreview.getBoundingClientRect().top;
+    currentHeadings.forEach((heading, idx) => {
+      const el = splitPreview.querySelector(
+        `#${CSS.escape(headingDomId('split', heading))}`
+      );
+      if (!el) return;
+      const previewTop =
+        el.getBoundingClientRect().top - previewRectTop + splitPreview.scrollTop;
+      anchors.push({
+        previewTop: Math.max(0, previewTop),
+        editorTop: Math.max(0, Math.min(editorTops[idx], editorMax))
+      });
+    });
+  }
+
+  anchors.push({ previewTop: previewMax, editorTop: editorMax });
+  anchors.sort((a, b) => a.previewTop - b.previewTop);
+  splitScrollAnchors = anchors;
+  return anchors;
+}
+
 function syncSplitEditorFromPreview() {
   if (!document.getElementById('splitPanel').classList.contains('active')) return;
   if (Date.now() < suppressSplitPreviewSyncUntil) return;
 
-  const previewMax = splitPreview.scrollHeight - splitPreview.clientHeight;
   const editorMax = splitEditor.scrollHeight - splitEditor.clientHeight;
-  const ratio = previewMax > 0 ? splitPreview.scrollTop / previewMax : 0;
-  splitEditor.scrollTop = Math.max(0, editorMax * ratio);
+  if (editorMax <= 0) return;
+
+  const anchors = splitScrollAnchors || buildSplitScrollAnchors();
+  if (anchors.length < 2) return;
+
+  const y = splitPreview.scrollTop;
+  let lo = anchors[0];
+  let hi = anchors[anchors.length - 1];
+  for (let k = 0; k < anchors.length - 1; k += 1) {
+    if (y >= anchors[k].previewTop && y <= anchors[k + 1].previewTop) {
+      lo = anchors[k];
+      hi = anchors[k + 1];
+      break;
+    }
+  }
+
+  const span = hi.previewTop - lo.previewTop;
+  const frac = span > 0 ? (y - lo.previewTop) / span : 0;
+  const editorTop = lo.editorTop + frac * (hi.editorTop - lo.editorTop);
+  splitEditor.scrollTop = Math.max(0, Math.min(editorTop, editorMax));
 }
 
 function requestSplitPreviewSync() {
@@ -843,6 +968,7 @@ function activateTab(tabName, options = {}) {
 editor.addEventListener('input', e => syncFromEditor(e.target.value));
 splitEditor.addEventListener('input', e => syncFromEditor(e.target.value));
 splitPreview.addEventListener('scroll', requestSplitPreviewSync);
+window.addEventListener('resize', () => { splitScrollAnchors = null; });
 schemaEditor.addEventListener('input', e => syncFromSchemaEditor(e.target.value));
 
 savePrdBtn.addEventListener('click', () => {
